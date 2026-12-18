@@ -382,6 +382,11 @@ func runSubCommand( //nolint: gocyclo,gocognit
 		return err
 	}
 
+	if err = mgr.Add(lifecycle.NewStuckWALReceiverTerminator(instance)); err != nil {
+		contextLogger.Error(err, "unable to create stuck WAL receiver terminator")
+		return err
+	}
+
 	slotReplicator := runner.NewReplicator(instance)
 	if err = mgr.Add(slotReplicator); err != nil {
 		contextLogger.Error(err, "unable to create slot replicator")

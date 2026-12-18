@@ -23,6 +23,7 @@ import (
 	"errors"
 	"regexp"
 	"syscall"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 
@@ -72,5 +73,43 @@ var _ = Describe("WAL receiver termination", func() {
 	It("reports a failure to signal the process", func() {
 		killProcess = func(int, syscall.Signal) error { return syscall.EPERM }
 		Expect(errors.Is(terminateProcess(42), syscall.EPERM)).To(BeTrue())
+	})
+})
+
+var _ = Describe("terminateStuckWALReceiver", func() {
+	stuckQuery := regexp.QuoteMeta("backend_type = 'walreceiver' AND " +
+		"lower(wait_event) = 'libpqwalreceiverconnect' " +
+		"AND backend_start < pg_catalog.now() - interval '10000 milliseconds'")
+
+	var signals []int
+
+	BeforeEach(func() {
+		signals = nil
+		original := killProcess
+		killProcess = func(pid int, _ syscall.Signal) error {
+			signals = append(signals, pid)
+			return nil
+		}
+		DeferCleanup(func() { killProcess = original })
+	})
+
+	It("terminates a WAL receiver connecting for longer than the timeout", func(ctx SpecContext) {
+		db, mock, err := sqlmock.New()
+		Expect(err).ToNot(HaveOccurred())
+		mock.ExpectQuery(stuckQuery).WillReturnRows(sqlmock.NewRows([]string{"pid"}).AddRow(42))
+
+		Expect(terminateStuckWALReceiver(ctx, db, 10*time.Second)).To(Equal(42))
+		Expect(signals).To(Equal([]int{42}))
+		Expect(mock.ExpectationsWereMet()).To(Succeed())
+	})
+
+	It("does nothing when no WAL receiver is stuck", func(ctx SpecContext) {
+		db, mock, err := sqlmock.New()
+		Expect(err).ToNot(HaveOccurred())
+		mock.ExpectQuery(stuckQuery).WillReturnRows(sqlmock.NewRows([]string{"pid"}))
+
+		Expect(terminateStuckWALReceiver(ctx, db, 10*time.Second)).To(BeZero())
+		Expect(signals).To(BeEmpty())
+		Expect(mock.ExpectationsWereMet()).To(Succeed())
 	})
 })

@@ -110,3 +110,33 @@ func terminateProcess(pid int) error {
 	}
 	return nil
 }
+
+// TerminateStuckWALReceiver stops a WAL receiver that has been trying to
+// connect for longer than timeout, so that PostgreSQL starts a new one with
+// the current primary_conninfo. libpq enforces no timeout on the
+// non-blocking connection the WAL receiver uses: a connection accepted by
+// the kernel of a frozen server, whose postmaster never answers the
+// SSLRequest, would otherwise keep the standby waiting indefinitely. It
+// returns the PID of the terminated process, or 0.
+func (instance *Instance) TerminateStuckWALReceiver(ctx context.Context, timeout time.Duration) (int, error) {
+	superUserDB, err := instance.GetSuperUserDB()
+	if err != nil {
+		return 0, err
+	}
+
+	return terminateStuckWALReceiver(ctx, superUserDB, timeout)
+}
+
+func terminateStuckWALReceiver(ctx context.Context, db *sql.DB, timeout time.Duration) (int, error) {
+	pid, err := queryWALReceiverPID(db, fmt.Sprintf(
+		"lower(wait_event) = 'libpqwalreceiverconnect' "+
+			"AND backend_start < pg_catalog.now() - interval '%d milliseconds'",
+		timeout.Milliseconds()))
+	if err != nil || pid == 0 {
+		return 0, err
+	}
+
+	log.FromContext(ctx).Info("Terminating a WAL receiver stuck connecting to the primary",
+		"pid", pid, "timeout", timeout)
+	return pid, terminateProcess(pid)
+}
