@@ -331,6 +331,15 @@ func (r *InstanceReconciler) Reconcile(
 		}
 	}
 
+	// PostgreSQL stops the WAL receiver of a standby detached for a failover
+	// when it reloads the configuration. Make sure it did, since the
+	// operator waits for it before electing the new primary.
+	if receiverRunning, err := r.instance.TerminateWALReceiverIfDetached(ctx); err != nil {
+		return reconcile.Result{}, err
+	} else if receiverRunning {
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+
 	waitingForFailoverQuorum, err := r.updateFailoverQuorumObject(ctx, cluster)
 	if err != nil {
 		return reconcile.Result{}, err

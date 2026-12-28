@@ -96,6 +96,20 @@ type PostgresqlStatus struct {
 	// manager that predates this field.
 	Divergence *TimelineDivergence `json:"divergence,omitempty"`
 
+	// ReplicationDetached is set on a standby: true when it has no
+	// primary_conninfo and no WAL receiver process, neither streaming nor
+	// connecting. It is checked before the WAL positions are read, so that
+	// the positions of a detached standby are final. Standbys detach during
+	// a failover, see NotDetachedStandbys. Nil on a primary, when the standby
+	// status could not be read, and on an instance manager that predates
+	// this field.
+	ReplicationDetached *bool `json:"replicationDetached,omitempty"`
+
+	// ReportsReplicationDetached is always true on an instance manager that
+	// supports ReplicationDetached. It tells a standby that could not be
+	// checked from one whose instance manager never detaches it.
+	ReportsReplicationDetached bool `json:"reportsReplicationDetached,omitempty"`
+
 	// This field is set when there is an error while extracting the
 	// status of a Pod
 	Error error `json:"-"`
@@ -400,6 +414,63 @@ func (list PostgresqlStatusList) AreWalReceiversDown(primaryName string) bool {
 	}
 
 	return true
+}
+
+// NotDetachedStandbys returns the names of the reachable standbys that have
+// not confirmed being detached from any upstream, ignoring the old primary.
+//
+// During a failover the operator elects a new primary only after every
+// reachable standby has detached: a standby still streaming from, or
+// connecting to, the old primary could send it a synchronous
+// acknowledgement after the new primary has been promoted. Standbys that are
+// not reporting and fenced instances are not waited for. A reachable and
+// ready standby whose state is unknown is waited for: it may be counted by
+// the failover quorum check, which relies on the reachable standbys being
+// detached. A standby whose instance manager predates the detachment is not
+// waited for, see StandbysWithoutDetachSupport.
+func (list PostgresqlStatusList) NotDetachedStandbys(oldPrimaryName string) []string {
+	var result []string
+	for idx := range list.Items {
+		item := &list.Items[idx]
+		if item.Pod == nil || item.Pod.Name == oldPrimaryName {
+			continue
+		}
+		if item.Error != nil || item.IsFenced || item.IsPrimary {
+			continue
+		}
+		if item.ReplicationDetached == nil && (!item.IsPodReady || !item.ReportsReplicationDetached) {
+			continue
+		}
+		if item.ReplicationDetached == nil || !*item.ReplicationDetached {
+			result = append(result, item.Pod.Name)
+		}
+	}
+
+	return result
+}
+
+// StandbysWithoutDetachSupport returns the names of the reachable and ready
+// standbys whose instance manager predates the detachment, ignoring the old
+// primary. They never detach, so waiting for them would block the failover
+// until they are upgraded, and they are not upgraded while a failover is in
+// progress. Until every standby is upgraded, a failover is only as safe as it
+// was before the detachment was introduced.
+func (list PostgresqlStatusList) StandbysWithoutDetachSupport(oldPrimaryName string) []string {
+	var result []string
+	for idx := range list.Items {
+		item := &list.Items[idx]
+		if item.Pod == nil || item.Pod.Name == oldPrimaryName {
+			continue
+		}
+		if item.Error != nil || item.IsFenced || item.IsPrimary || !item.IsPodReady {
+			continue
+		}
+		if !item.ReportsReplicationDetached {
+			result = append(result, item.Pod.Name)
+		}
+	}
+
+	return result
 }
 
 // IsPodReporting if a pod is ready

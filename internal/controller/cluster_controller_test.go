@@ -1059,11 +1059,12 @@ var _ = Describe("Updating target primary", func() {
 					Pod:         &instances[1],
 				},
 				{
-					CurrentLsn:  cnpgTypes.LSN("0/0"),
-					ReceivedLsn: cnpgTypes.LSN("0/0"),
-					ReplayLsn:   cnpgTypes.LSN("0/0"),
-					IsPodReady:  true,
-					Pod:         &instances[2],
+					CurrentLsn:          cnpgTypes.LSN("0/0"),
+					ReceivedLsn:         cnpgTypes.LSN("0/0"),
+					ReplayLsn:           cnpgTypes.LSN("0/0"),
+					IsPodReady:          true,
+					ReplicationDetached: ptr.To(true),
+					Pod:                 &instances[2],
 				},
 			},
 		}
@@ -1099,6 +1100,96 @@ var _ = Describe("Updating target primary", func() {
 				g.Expect(err).ToNot(HaveOccurred())
 				g.Expect(selectedPrimary).To(Equal(statusList.Items[0].Pod.Name))
 			}).WithTimeout(5 * time.Second).Should(Succeed())
+		})
+	})
+
+	It("waits for the reachable standbys to detach before electing a new primary", func(ctx SpecContext) {
+		namespace := newFakeNamespace(env.client)
+		cluster := newFakeCNPGCluster(env.client, namespace)
+
+		jobs := generateFakeInitDBJobs(env.client, cluster)
+		instances := generateFakeClusterPods(env.client, cluster, true)
+		pvc := generateClusterPVC(env.client, cluster, persistentvolumeclaim.StatusReady)
+		resources := &managedResources{
+			nodes:     nil,
+			instances: corev1.PodList{Items: instances},
+			pvcs:      corev1.PersistentVolumeClaimList{Items: pvc},
+			jobs:      batchv1.JobList{Items: jobs},
+		}
+
+		cluster.Status.CurrentPrimary = instances[0].Name
+		cluster.Status.TargetPrimary = apiv1.PendingFailoverMarker
+		cluster.Status.Phase = apiv1.PhaseFailOver
+
+		newStatusList := func(firstDetached, secondDetached *bool) postgres.PostgresqlStatusList {
+			return postgres.PostgresqlStatusList{
+				Items: []postgres.PostgresqlStatus{
+					{
+						CurrentLsn:          cnpgTypes.LSN("0/0"),
+						ReceivedLsn:         cnpgTypes.LSN("0/2"),
+						ReplayLsn:           cnpgTypes.LSN("0/2"),
+						IsPodReady:          true,
+						ReplicationDetached: firstDetached,
+						Pod:                 &instances[1],
+					},
+					{
+						CurrentLsn:          cnpgTypes.LSN("0/0"),
+						ReceivedLsn:         cnpgTypes.LSN("0/1"),
+						ReplayLsn:           cnpgTypes.LSN("0/1"),
+						IsPodReady:          true,
+						ReplicationDetached: secondDetached,
+						Pod:                 &instances[2],
+					},
+				},
+			}
+		}
+
+		By("not electing while a standby is still attached", func() {
+			selectedPrimary, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, newStatusList(ptr.To(true), ptr.To(false)), resources)
+			Expect(err).To(MatchError(ErrStandbysNotDetached))
+			Expect(selectedPrimary).To(BeEmpty())
+			Expect(cluster.Status.TargetPrimary).To(Equal(apiv1.PendingFailoverMarker))
+		})
+
+		By("electing once a standby that was attached is not reachable anymore", func() {
+			statusList := newStatusList(ptr.To(true), ptr.To(false))
+			statusList.Items[1].Error = fmt.Errorf("instance is not reachable")
+			selectedPrimary, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, statusList, resources)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(selectedPrimary).To(Equal(instances[1].Name))
+		})
+
+		By("not electing while the state of an upgraded standby is unknown", func() {
+			cluster.Status.TargetPrimary = apiv1.PendingFailoverMarker
+			statusList := newStatusList(ptr.To(true), nil)
+			statusList.Items[1].ReportsReplicationDetached = true
+			_, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, statusList, resources)
+			Expect(err).To(MatchError(ErrStandbysNotDetached))
+		})
+
+		By("still waiting for an upgraded standby when the other one is not upgraded", func() {
+			statusList := newStatusList(nil, ptr.To(false))
+			_, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, statusList, resources)
+			Expect(err).To(MatchError(ErrStandbysNotDetached))
+		})
+
+		By("electing when the instance manager of a standby is not upgraded", func() {
+			selectedPrimary, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, newStatusList(ptr.To(true), nil), resources)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(selectedPrimary).To(Equal(instances[1].Name))
+		})
+
+		By("electing when every standby is detached", func() {
+			cluster.Status.TargetPrimary = apiv1.PendingFailoverMarker
+			selectedPrimary, err := env.clusterReconciler.reconcileTargetPrimaryForNonReplicaCluster(
+				ctx, cluster, newStatusList(ptr.To(true), ptr.To(true)), resources)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(selectedPrimary).To(Equal(instances[1].Name))
 		})
 	})
 
@@ -1280,11 +1371,12 @@ var _ = Describe("Updating target primary", func() {
 					Pod:         &instances[1], // fenced, built first
 				},
 				{
-					CurrentLsn:  cnpgTypes.LSN("0/0"),
-					ReceivedLsn: cnpgTypes.LSN("0/0"),
-					ReplayLsn:   cnpgTypes.LSN("0/0"),
-					IsPodReady:  true,
-					Pod:         &instances[2], // healthy, built second
+					CurrentLsn:          cnpgTypes.LSN("0/0"),
+					ReceivedLsn:         cnpgTypes.LSN("0/0"),
+					ReplayLsn:           cnpgTypes.LSN("0/0"),
+					IsPodReady:          true,
+					ReplicationDetached: ptr.To(true),
+					Pod:                 &instances[2], // healthy, built second
 				},
 			},
 		}
@@ -1329,17 +1421,19 @@ var _ = Describe("Updating target primary", func() {
 		statusList := postgres.PostgresqlStatusList{
 			Items: []postgres.PostgresqlStatus{
 				{
-					ReceivedLsn: cnpgTypes.LSN("0/30"),
-					ReplayLsn:   cnpgTypes.LSN("0/30"),
-					IsPodReady:  true,
-					Divergence:  divergence,
-					Pod:         &instances[1], // diverged, but the most advanced
+					ReceivedLsn:         cnpgTypes.LSN("0/30"),
+					ReplayLsn:           cnpgTypes.LSN("0/30"),
+					IsPodReady:          true,
+					ReplicationDetached: ptr.To(true),
+					Divergence:          divergence,
+					Pod:                 &instances[1], // diverged, but the most advanced
 				},
 				{
-					ReceivedLsn: cnpgTypes.LSN("0/20"),
-					ReplayLsn:   cnpgTypes.LSN("0/20"),
-					IsPodReady:  true,
-					Pod:         &instances[2],
+					ReceivedLsn:         cnpgTypes.LSN("0/20"),
+					ReplayLsn:           cnpgTypes.LSN("0/20"),
+					IsPodReady:          true,
+					ReplicationDetached: ptr.To(true),
+					Pod:                 &instances[2],
 				},
 			},
 		}

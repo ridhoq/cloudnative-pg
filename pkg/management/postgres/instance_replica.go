@@ -70,7 +70,19 @@ func (instance *Instance) RefreshReplicaConfiguration(
 
 func (instance *Instance) writeReplicaConfigurationForReplica(cluster *apiv1.Cluster) (changed bool, err error) {
 	slotName := cluster.GetSlotNameFromInstanceName(instance.GetPodName())
-	primaryConnInfo := instance.GetPrimaryConnInfo()
+
+	// The on-disk configuration keeps a standby detached across instance
+	// manager restarts
+	wasDetached := instance.detachedForFailover.Load() || hasEmptyPrimaryConnInfo(instance.PgData)
+	detached := mustDetachFromUpstream(cluster, wasDetached)
+	instance.setDetachedForFailover(detached)
+
+	// An empty primary_conninfo stops the WAL receiver, even one that is
+	// still connecting, and prevents PostgreSQL from starting a new one
+	primaryConnInfo := ""
+	if !detached {
+		primaryConnInfo = instance.GetPrimaryConnInfo()
+	}
 	return UpdateReplicaConfiguration(instance.PgData, primaryConnInfo, slotName)
 }
 

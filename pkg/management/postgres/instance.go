@@ -249,6 +249,14 @@ type Instance struct {
 	// so access is synchronized through an atomic pointer.
 	cluster atomic.Pointer[apiv1.Cluster]
 
+	// detachedForFailover is set while this standby is detached from any
+	// upstream because of a failover, see mustDetachFromUpstream
+	detachedForFailover atomic.Bool
+
+	// detachedSince is when detachedForFailover was last set, in Unix
+	// nanoseconds
+	detachedSince atomic.Int64
+
 	// systemID caches the pg_control system identifier, which never changes
 	systemID      string
 	systemIDMutex sync.Mutex

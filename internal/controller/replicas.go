@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cloudnative-pg/machinery/pkg/log"
@@ -43,6 +44,11 @@ var ErrWalReceiversRunning = fmt.Errorf("wal receivers are still running")
 // ErrWaitingOnFailOverDelay is raised when the primary server can't be elected because the .spec.failoverDelay hasn't
 // elapsed yet
 var ErrWaitingOnFailOverDelay = fmt.Errorf("current primary isn't healthy, waiting for the delay before triggering a failover") //nolint: lll
+
+// ErrStandbysNotDetached is raised when a failover can't elect a new primary
+// because a reachable standby has not yet confirmed it stopped replicating
+// from the old primary
+var ErrStandbysNotDetached = fmt.Errorf("standbys are not detached from the old primary yet")
 
 // ErrQuorumCheckFailed is raised when a failover can't complete because the quorum check no
 // longer guarantees that the elected candidate holds every acknowledged transaction
@@ -181,6 +187,25 @@ func (r *ClusterReconciler) reconcileTargetPrimaryForNonReplicaCluster(
 		return "", ErrWalReceiversRunning
 	}
 
+	// Before electing the new primary, wait for every reachable standby to
+	// stop replicating: a WAL receiver still connected or connecting to the
+	// old primary could send it a synchronous acknowledgement after the
+	// new primary is promoted, for example when the old primary was frozen
+	// and is thawed. Standbys detach on their own when they see the
+	// pending failover. Standbys that are not reachable are not waited
+	// for: when the failover quorum is active, the check below only counts
+	// reachable standbys, so those that may still be attached to the old
+	// primary cannot make up a synchronous quorum there. Standbys whose
+	// instance manager does not support detaching are not waited for either:
+	// the pending failover would block the rollout that upgrades them.
+	if cluster.Status.TargetPrimary == apiv1.PendingFailoverMarker {
+		if notDetached := status.NotDetachedStandbys(cluster.Status.CurrentPrimary); len(notDetached) > 0 {
+			contextLogger.Info("Waiting for the standbys to detach from the old primary",
+				"standbys", notDetached)
+			return "", ErrStandbysNotDetached
+		}
+	}
+
 	// Re-verify quorum safety right before failing over: the set of
 	// promotable replicas may have degraded since we committed to a failover,
 	// while we were waiting for the WAL receivers to go down.
@@ -197,6 +222,15 @@ func (r *ClusterReconciler) reconcileTargetPrimaryForNonReplicaCluster(
 	// This may be tha last step of a failover if target primary is set to apiv1.PendingFailoverMarker
 	// or change the target primary if the current one is not valid anymore.
 	if cluster.Status.TargetPrimary == apiv1.PendingFailoverMarker {
+		if unsupported := status.StandbysWithoutDetachSupport(cluster.Status.CurrentPrimary); len(unsupported) > 0 {
+			contextLogger.Warning("Failing over without detaching every standby from the old primary, "+
+				"because some instance managers are not upgraded yet",
+				"standbys", unsupported)
+			r.Recorder.Eventf(cluster, "Warning", "FailoverWithoutDetach",
+				"Failing over from %v while the instance manager of %v is not upgraded: "+
+					"the old primary may still acknowledge writes if it is running",
+				cluster.Status.CurrentPrimary, strings.Join(unsupported, ", "))
+		}
 		contextLogger.Info("Failing over", "newPrimary", mostAdvancedInstance.Pod.Name)
 		status.LogStatus(ctx)
 		contextLogger.Debug("Cluster status before failover", "instances", resources.instances)

@@ -510,3 +510,42 @@ var _ = Describe("ExcludingDiverged", func() {
 		Expect(list.Items).To(HaveLen(3), "the original list is left untouched")
 	})
 })
+
+var _ = Describe("NotDetachedStandbys", func() {
+	pod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+
+	It("lists the reachable standbys that are still attached", func() {
+		list := PostgresqlStatusList{Items: []PostgresqlStatus{
+			{Pod: pod("pg-1"), ReplicationDetached: ptr.To(false)},
+			{Pod: pod("pg-2"), IsPrimary: true},
+			{Pod: pod("pg-3"), ReplicationDetached: ptr.To(true)},
+			{Pod: pod("pg-4"), ReplicationDetached: ptr.To(false)},
+			{Pod: pod("pg-5"), IsPodReady: true, ReportsReplicationDetached: true},
+		}}
+		Expect(list.NotDetachedStandbys("pg-2")).To(Equal([]string{"pg-1", "pg-4", "pg-5"}))
+	})
+
+	It("does not wait for the standbys whose instance manager cannot detach them", func() {
+		list := PostgresqlStatusList{Items: []PostgresqlStatus{
+			{Pod: pod("pg-1"), IsPodReady: true},
+			{Pod: pod("pg-2"), IsPodReady: true},
+			{Pod: pod("pg-3"), IsPodReady: true, ReportsReplicationDetached: true, ReplicationDetached: ptr.To(false)},
+			{Pod: pod("pg-4"), IsPodReady: true, Error: fmt.Errorf("unreachable")},
+			{Pod: pod("pg-5")},
+		}}
+		Expect(list.NotDetachedStandbys("pg-2")).To(Equal([]string{"pg-3"}))
+		Expect(list.StandbysWithoutDetachSupport("pg-2")).To(Equal([]string{"pg-1"}))
+	})
+
+	It("ignores the old primary and the standbys that cannot be waited for", func() {
+		list := PostgresqlStatusList{Items: []PostgresqlStatus{
+			{Pod: pod("pg-1"), ReplicationDetached: ptr.To(false), Error: fmt.Errorf("unreachable")},
+			{Pod: pod("pg-2"), ReplicationDetached: ptr.To(false)},
+			{Pod: pod("pg-3"), ReplicationDetached: ptr.To(false), IsFenced: true},
+			{Pod: pod("pg-4")},
+		}}
+		Expect(list.NotDetachedStandbys("pg-2")).To(BeEmpty())
+	})
+})

@@ -825,6 +825,10 @@ func (r *ClusterReconciler) handleSwitchover(
 			contextLogger.Info("Waiting for all WAL receivers to be down to elect a new primary")
 			return &ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 		}
+		if errors.Is(err, ErrStandbysNotDetached) {
+			contextLogger.Info("Waiting for the standbys to detach from the old primary to elect a new primary")
+			return &ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		}
 		if errors.Is(err, ErrQuorumCheckFailed) {
 			contextLogger.Info("Quorum check no longer satisfied, waiting before completing the failover")
 			return &ctrl.Result{RequeueAfter: 1 * time.Second}, nil

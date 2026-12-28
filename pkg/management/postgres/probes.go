@@ -46,6 +46,8 @@ func (instance *Instance) GetStatus() (result *postgres.PostgresqlStatus, err er
 		InstanceManagerVersion: versions.Version,
 		MightBeUnavailable:     instance.MightBeUnavailable(),
 		SystemID:               instance.GetSystemID(),
+
+		ReportsReplicationDetached: true,
 	}
 
 	// this deferred function may override the error returned. Take extra care.
@@ -534,6 +536,14 @@ func (instance *Instance) fillStatusFromReplica(result *postgres.PostgresqlStatu
 		return err
 	}
 
+	// Before reading the WAL positions: a standby that is detached
+	// receives no more WAL, so the positions read below are final
+	detached, err := instance.isReplicationDetached()
+	if err != nil {
+		return err
+	}
+	result.ReplicationDetached = &detached
+
 	// pg_last_wal_receive_lsn may be NULL when using non-streaming
 	// replicas
 	row := superUserDB.QueryRow(
@@ -565,6 +575,26 @@ func (instance *Instance) fillStatusFromReplica(result *postgres.PostgresqlStatu
 		return err
 	}
 	return nil
+}
+
+// isReplicationDetached is true when this standby has no primary_conninfo
+// and no WAL receiver process. A WAL receiver that is still connecting is
+// not listed in pg_stat_wal_receiver, but it is in pg_stat_activity.
+func (instance *Instance) isReplicationDetached() (bool, error) {
+	superUserDB, err := instance.GetSuperUserDB()
+	if err != nil {
+		return false, err
+	}
+
+	var detached bool
+	row := superUserDB.QueryRow(
+		"SELECT current_setting('primary_conninfo') = '' " +
+			"AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE backend_type = 'walreceiver')")
+	if err := row.Scan(&detached); err != nil {
+		return false, err
+	}
+
+	return detached, nil
 }
 
 // DetectTimelineDivergence checks, from this standby's own pg_wal, whether it
